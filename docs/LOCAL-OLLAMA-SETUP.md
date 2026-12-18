@@ -213,7 +213,7 @@ Compare against a snapshot taken before the upgrade (`ollama list > ~/.ollama-li
 
 ### 3. Confirm forge's reach to Ollama
 
-Forge's agent containers reach Ollama via the `forge-ollama-proxy` alias on the `forge-network` docker bridge. The alias is only resolvable from inside containers attached to that network — not from the host OS. Two ways to smoke-test:
+Two paths lead from forge-network to Ollama. **Agent sessions** reach it directly through the host gateway (`host.docker.internal:11434`, mapped via `extra_hosts`), so Ollama must listen beyond loopback (`OLLAMA_HOST=0.0.0.0`). **The eval harness** goes through the `forge-ollama-proxy` socat container. `forge doctor` probes both (plus Forgejo) from a throwaway container on forge-network, and `pytest tests/integration` asserts the same. The proxy alias is only resolvable from inside containers attached to that network — not from the host OS. Manual smoke tests:
 
 ```bash
 # From inside a container on forge-network (mirrors what an agent does)

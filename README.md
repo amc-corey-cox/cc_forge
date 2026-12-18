@@ -61,22 +61,28 @@ uv sync
 
 ### First-Time Setup
 
-1. Start the forge infrastructure:
-   ```bash
-   docker compose -f docker/docker-compose.yml up -d
-   ```
+```bash
+uv run forge setup     # docker gid, stack, Forgejo admin + token, CI runner
+uv run forge doctor    # re-check any time; prints a fix for each problem
+```
 
+`forge setup` detects the host's docker group id into `docker/.env`, starts the stack,
+creates a Forgejo admin (printing its web UI password once) and an API token written to
+`~/.config/forge/config.env` (mode 600), and registers the CI runner. It's safe to
+re-run: finished steps are skipped, a working token is never replaced, and no admin is
+created when Forgejo already has users (use `--username` to pick whose token to create).
+
+<details><summary>Manual setup</summary>
+
+1. Set `FORGE_DOCKER_GID` in `docker/.env` to `getent group docker`'s gid, then
+   `docker compose -f docker/docker-compose.yml up -d`
 2. Open Forgejo at `http://localhost:3000` and create an admin account
+3. Generate an API token (Settings > Applications) with `read:user`, `write:repository`,
+   `write:issue`, and put `FORGE_FORGEJO_TOKEN=<token>` in `~/.config/forge/config.env`
+   (`chmod 600` it)
+4. Register the runner — see [docker/README.md](docker/README.md#first-time-runner-registration)
 
-3. Generate an API token in Forgejo (Settings > Applications > Generate Token)
-
-4. Configure forge:
-   ```bash
-   mkdir -p ~/.config/forge
-   cat > ~/.config/forge/config.env << 'EOF'
-   FORGE_FORGEJO_TOKEN=your-token-here
-   EOF
-   ```
+</details>
 
 ### Run a Session
 
@@ -90,11 +96,16 @@ forge run --claude
 # Use Aider instead of Claude Code:
 forge run --agent aider
 
-# Check running sessions:
-forge status
+# Pick a different local model for one session (list them with `forge models`):
+forge run --model qwen3-coder-32k
 
-# Stop all sessions:
+# Check sessions (--all includes stopped ones), stop them, clean up leftovers:
+forge status
 forge stop --all
+forge clean --apply
+
+# What did past sessions do?
+forge history
 ```
 
 What happens when you type `forge`:

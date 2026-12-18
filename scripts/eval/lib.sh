@@ -31,6 +31,7 @@ agent_bootstrap() {
     qualified=$(opencode_qualify_model "$model") || return 1
     bare=${qualified#ollama/}
     config=$(jq -n --arg url "$ollama_url/v1" --arg model "$bare" '{
+        autoupdate: false,
         permission: { bash: "allow", edit: "allow", webfetch: "allow" },
         provider: {
             ollama: {

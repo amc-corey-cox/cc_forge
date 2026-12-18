@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
     from cc_forge.agents import AgentAdapter
 
 CONTAINER_PREFIX = "forge-agent-"
+AGENT_IMAGE_LABEL = "forge.role=agent-image"
 
 
 def _rewrite_url(url: str, docker_host: str) -> str:
@@ -45,6 +48,14 @@ def _internal_forgejo_url(url: str) -> str:
 
 def _docker_client() -> docker.DockerClient:
     return docker.from_env()
+
+
+def new_container_name(repo_name: str) -> str:
+    """A unique agent container name; also the session's id in forge history.
+
+    Random suffix: two sessions started in the same second must not collide.
+    """
+    return f"{CONTAINER_PREFIX}{repo_name}-{int(time.time())}-{secrets.token_hex(2)}"
 
 
 def ensure_infrastructure_running(config: ForgeConfig) -> None:
@@ -101,6 +112,9 @@ def ensure_agent_image_built(config: ForgeConfig) -> str:
         dockerfile="Dockerfile.agent",
         tag=image_tag,
         rm=True,
+        # Lets `forge clean` find this image's dangling predecessors after a rebuild
+        # without touching unrelated dangling images on the host.
+        labels={"forge.role": "agent-image"},
     )
     return image_tag
 
@@ -250,12 +264,14 @@ def run_agent_container(
     agent: str,
     adapter: AgentAdapter,
     passthrough: bool = False,
+    model: str = "",
+    name: str = "",
 ) -> str:
     """Launch an agent container on forge-network. Returns container ID."""
     client = _docker_client()
     image_tag = ensure_agent_image_built(config)
 
-    container_name = f"{CONTAINER_PREFIX}{repo_name}-{int(time.time())}"
+    container_name = name or new_container_name(repo_name)
 
     # The agent reaches Forgejo only as forge-forgejo:3000 on forge-network,
     # regardless of the ROOT_URL the clone URL was built from.
@@ -283,7 +299,16 @@ def run_agent_container(
         name=container_name,
         network="forge-network",
         environment=environment,
-        labels={"forge.role": "agent", "forge.repo": repo_name},
+        labels={
+            "forge.role": "agent",
+            "forge.repo": repo_name,
+            "forge.agent": agent,
+            "forge.model": "api" if passthrough else model,
+            "forge.branch": branch,
+            # The owning forge process; `forge clean` treats a running container
+            # whose owner is gone (terminal killed, SIGKILL) as orphaned.
+            "forge.pid": str(os.getpid()),
+        },
         extra_hosts=extra_hosts or None,
         stdin_open=True,
         tty=True,
@@ -376,18 +401,104 @@ def stop_container(container_id: str) -> None:
     cleanup_container(container_id)
 
 
-def list_forge_containers() -> list[dict]:
-    """List all running forge agent containers."""
+def list_forge_containers(include_stopped: bool = False) -> list[dict]:
+    """List forge agent containers (running only, unless *include_stopped*)."""
     client = _docker_client()
     containers = client.containers.list(
+        all=include_stopped,
         filters={"label": "forge.role=agent"},
     )
+    return [_describe(c) for c in containers]
+
+
+def _describe(c) -> dict:
+    labels = c.labels or {}
+    pid = labels.get("forge.pid", "")
+    return {
+        "id": c.id,
+        "name": c.name,
+        "status": c.status,
+        "repo": labels.get("forge.repo", "unknown"),
+        "agent": labels.get("forge.agent", ""),
+        "model": labels.get("forge.model", ""),
+        "branch": labels.get("forge.branch", ""),
+        "created": c.attrs.get("Created", ""),
+        "orphaned": (c.status in ("running", "created") and pid.isdigit()
+                     and not _pid_alive(int(pid))),
+    }
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def stale_containers() -> list[dict]:
+    """Forge agent containers that no session owns: stopped, dead, or orphaned."""
     return [
-        {
-            "id": c.id,
-            "name": c.name,
-            "status": c.status,
-            "repo": c.labels.get("forge.repo", "unknown"),
-        }
-        for c in containers
+        c for c in list_forge_containers(include_stopped=True)
+        if c["status"] in ("exited", "dead") or c["orphaned"]
     ]
+
+
+def remove_container(container_id: str) -> None:
+    """Force-remove a container (running or not)."""
+    try:
+        _docker_client().containers.get(container_id).remove(force=True)
+    except NotFound:
+        pass
+
+
+def dangling_agent_images() -> list[dict]:
+    """Untagged leftovers of earlier agent-image builds."""
+    images = _docker_client().images.list(
+        filters={"dangling": True, "label": AGENT_IMAGE_LABEL}
+    )
+    return [{"id": i.id, "size": i.attrs.get("Size", 0)} for i in images]
+
+
+def remove_image(image_id: str) -> None:
+    try:
+        _docker_client().images.remove(image_id)
+    except NotFound:
+        pass
+
+
+def forge_network_targets(config: ForgeConfig) -> dict[str, str]:
+    """The URLs an agent container depends on, as seen from inside forge-network."""
+    return {
+        "Forgejo (clone path)": "http://forge-forgejo:3000/api/healthz",
+        "Ollama via host gateway (sessions)":
+            _rewrite_url(config.ollama_cpu_url, "host.docker.internal").rstrip("/") + "/api/tags",
+        "Ollama via proxy (eval harness)": "http://forge-ollama-proxy:11434/api/tags",
+    }
+
+
+def probe_from_forge_network(config: ForgeConfig, urls: dict[str, str],
+                             timeout: int = 5) -> dict[str, bool]:
+    """GET each URL from a throwaway container on forge-network; True where it answered 2xx.
+
+    Uses the agent image (it has curl) with the same host-gateway mapping agent
+    sessions get, so a pass here means a real session can reach the same endpoints.
+    """
+    import shlex
+
+    script = "; ".join(
+        f"curl -sf -o /dev/null -m {timeout} {shlex.quote(u)} && echo OK {i} || echo FAIL {i}"
+        for i, u in enumerate(urls.values())
+    )
+    out = _docker_client().containers.run(
+        config.agent_image,
+        entrypoint=["sh", "-c", script],
+        network="forge-network",
+        extra_hosts={"host.docker.internal": "host-gateway"},
+        labels={"forge.role": "probe"},
+        remove=True,
+    ).decode(errors="replace")
+    passed = {int(line.split()[1]) for line in out.splitlines() if line.startswith("OK ")}
+    return {name: i in passed for i, name in enumerate(urls)}

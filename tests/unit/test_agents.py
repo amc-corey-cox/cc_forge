@@ -130,22 +130,24 @@ class TestOpenCodeAdapter:
     def test_does_not_support_passthrough(self):
         assert self.adapter.supports_passthrough is False
 
-    def test_build_cmd_qualifies_model_with_provider(self):
-        """OpenCode addresses models as provider/model, unlike Claude Code."""
-        config = _make_config(agent_model=AGENT_MODEL_DEFAULT)
-        cmd = self.adapter.build_cmd(config, passthrough=False)
-        assert cmd == ["opencode", "-m", f"ollama/{AGENT_MODEL_DEFAULT}", "--auto"]
-
-    def test_build_cmd_uses_config_model(self):
+    def test_build_cmd_takes_model_from_config_file(self):
+        """OpenCode 2's interactive command has no -m flag; the injected
+        opencode.json names the model instead."""
         config = _make_config(agent_model="deepseek-coder")
-        cmd = self.adapter.build_cmd(config, passthrough=False)
-        assert cmd == ["opencode", "-m", "ollama/deepseek-coder", "--auto"]
+        assert self.adapter.build_cmd(config, passthrough=False) == ["opencode", "--auto"]
 
-    def test_build_cmd_does_not_double_qualify(self):
-        """A model copied from aider's convention already carries the prefix."""
-        config = _make_config(agent_model="ollama/deepseek-coder")
-        cmd = self.adapter.build_cmd(config, passthrough=False)
-        assert cmd == ["opencode", "-m", "ollama/deepseek-coder", "--auto"]
+    @pytest.mark.parametrize("model,expected", [
+        (AGENT_MODEL_DEFAULT, f"ollama/{AGENT_MODEL_DEFAULT}"),
+        ("deepseek-coder", "ollama/deepseek-coder"),
+        # A model copied from aider's convention already carries the prefix.
+        ("ollama/deepseek-coder", "ollama/deepseek-coder"),
+    ])
+    def test_model_qualified_with_provider(self, model, expected):
+        """OpenCode addresses models as provider/model, unlike Claude Code."""
+        config = _make_config(agent_model=model)
+        qualified = self.adapter._qualified_model(config)
+        assert qualified == expected
+        assert json.loads(_opencode_config(config, qualified))["model"] == expected
 
     def test_build_cmd_rejects_other_providers(self):
         """inject_state only configures ollama, so another provider would launch

@@ -24,17 +24,26 @@ from cc_forge.docker import (
 )
 
 
+def bare_model_name(model: str) -> str:
+    """Drop an ``ollama/`` provider prefix: ``ollama/qwen3-coder-64k`` → ``qwen3-coder-64k``."""
+    return model.removeprefix("ollama/")
+
+
 class AgentAdapter(ABC):
     """Interface that each agent harness must implement."""
 
     supports_passthrough: bool = False
-    default_model: str = ""
+    # Container paths holding the agent's own record of the session; copied into
+    # forge history before the container is removed. Missing paths are skipped.
+    transcript_paths: tuple[str, ...] = ()
 
     def _model(self, config: ForgeConfig) -> str:
-        """Return the model to use: config value if explicitly set, else adapter default."""
-        if config.agent_model != AGENT_MODEL_DEFAULT or not self.default_model:
-            return config.agent_model
-        return self.default_model
+        """The configured Ollama model as a bare name (any ``ollama/`` prefix dropped).
+
+        One spelling works for every harness: each adapter re-qualifies it in the
+        form its CLI expects.
+        """
+        return bare_model_name(config.agent_model or AGENT_MODEL_DEFAULT)
 
     @abstractmethod
     def build_cmd(self, config: ForgeConfig, passthrough: bool) -> list[str]:
@@ -255,6 +264,9 @@ def _opencode_config(config: ForgeConfig, qualified_model: str) -> bytes:
     ollama_url = _rewrite_url(config.ollama_cpu_url, "host.docker.internal")
     model = qualified_model.split("/", 1)[1]
     doc = {
+        "model": qualified_model,
+        # The image pins the version; don't let the TUI offer to replace it.
+        "autoupdate": False,
         "permission": {"bash": "allow", "edit": "allow", "webfetch": "allow"},
         "provider": {
             "ollama": {
@@ -293,7 +305,7 @@ class ClaudeAdapter(AgentAdapter):
     """Adapter for Claude Code agent."""
 
     supports_passthrough = True
-    default_model = "qwen3-coder-64k"
+    transcript_paths = ("/home/agent/.claude/projects",)
 
     def build_cmd(self, config: ForgeConfig, passthrough: bool) -> list[str]:
         cmd = ["claude", "--dangerously-skip-permissions"]
@@ -326,10 +338,15 @@ class AiderAdapter(AgentAdapter):
     """Adapter for Aider agent."""
 
     supports_passthrough = False
-    default_model = "ollama/qwen3-coder-64k"
+    transcript_paths = ("/workspace/repo/.aider.chat.history.md",)
 
     def build_cmd(self, config: ForgeConfig, passthrough: bool) -> list[str]:
-        return ["aider", "--model", self._model(config)]
+        # aider routes through litellm, which needs the provider prefix. A value
+        # naming another provider (e.g. openai/...) is passed through untouched.
+        model = config.agent_model or AGENT_MODEL_DEFAULT
+        if "/" not in model:
+            model = f"ollama/{model}"
+        return ["aider", "--model", model]
 
     def container_env(self, config: ForgeConfig, passthrough: bool) -> dict[str, str]:
         env = _ollama_environment(config)
@@ -344,7 +361,7 @@ class OpenCodeAdapter(AgentAdapter):
     """Adapter for the OpenCode agent."""
 
     supports_passthrough = False
-    default_model = AGENT_MODEL_DEFAULT
+    transcript_paths = ("/home/agent/.local/share/opencode",)
 
     def _qualified_model(self, config: ForgeConfig) -> str:
         """Model as ``provider/model``, which is the form OpenCode expects.
@@ -354,7 +371,7 @@ class OpenCodeAdapter(AgentAdapter):
         providers: :meth:`inject_state` only configures ollama, so those would
         launch against a provider the config never defines.
         """
-        model = self._model(config)
+        model = config.agent_model or AGENT_MODEL_DEFAULT
         if "/" not in model:
             return f"ollama/{model}"
         provider = model.split("/", 1)[0]
@@ -368,7 +385,10 @@ class OpenCodeAdapter(AgentAdapter):
     def build_cmd(self, config: ForgeConfig, passthrough: bool) -> list[str]:
         # --auto approves permissions not explicitly denied, matching the
         # unattended posture the other adapters run with in the container.
-        return ["opencode", "-m", self._qualified_model(config), "--auto"]
+        # The model comes from the injected config: OpenCode 2's interactive
+        # command has no -m flag (only `opencode run` does).
+        self._qualified_model(config)  # reject non-ollama providers up front
+        return ["opencode", "--auto"]
 
     def container_env(self, config: ForgeConfig, passthrough: bool) -> dict[str, str]:
         return _ollama_environment(config)

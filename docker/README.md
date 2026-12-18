@@ -105,7 +105,8 @@ and it stays isolated on `forge-network`. Job containers it spawns are unprivile
 
 ### First-time runner registration
 
-The daemon needs a registered `/data/.runner` file before it will start. Generate a
+`forge setup` does this for you (and skips it when the runner is already registered).
+The manual steps, for reference: the daemon needs a registered `/data/.runner` file before it will start. Generate a
 registration token, then register once into the `runner-data` volume. Generate the token as
 the `git` user — Forgejo refuses to run its CLI as root:
 

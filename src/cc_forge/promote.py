@@ -10,9 +10,13 @@ marked-but-open item means a run failed partway and needs a look.
 from __future__ import annotations
 
 import os
+import json
 import re
+import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 import click
 import httpx
@@ -21,15 +25,19 @@ from cc_forge.config import ForgeConfig
 from cc_forge.forgejo import ForgejoClient, ForgejoError
 from cc_forge.git import (
     GitError,
+    commit_tree,
     create_branch_from_ref,
     fetch_remote,
+    first_parent_log,
     get_current_branch,
     get_remote_url,
     get_repo_name,
     get_repo_root,
     has_remote,
     is_git_repo,
+    push_refspec,
     push_to_remote,
+    rev_parse,
 )
 
 
@@ -526,3 +534,130 @@ def _run_gh(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def _has_ambient_gh_auth(env: dict[str, str]) -> bool:
     return _run_gh(["auth", "status"], env=env).returncode == 0
+
+
+# --- Batch sync: Forgejo main → one GitHub PR -------------------------------
+#
+# For repos where Forgejo is home and GitHub is a downstream copy. Instead of
+# carrying commits over (which replays their author dates onto GitHub), a sync
+# makes ONE commit on top of GitHub's main whose tree is exactly Forgejo's main,
+# and opens one PR for it. Squash-merging that PR keeps GitHub's tree identical
+# to some Forgejo commit — which is how the next sync finds its starting point.
+
+SYNC_BRANCH_PREFIX = "forge-sync/"
+SYNC_SEARCH_DEPTH = 2000
+
+
+def _last_synced_commit(repo_root: Path, forgejo_ref: str, github_tree: str) -> str | None:
+    """Newest first-parent commit on *forgejo_ref* whose tree equals GitHub's tree."""
+    for line in first_parent_log(repo_root, forgejo_ref, "%H %T", SYNC_SEARCH_DEPTH):
+        sha, tree = line.split()
+        if tree == github_tree:
+            return sha
+    return None
+
+
+def _open_sync_prs(config: ForgeConfig, repo_root: Path, github_repo: str) -> list[str]:
+    """URLs of open GitHub PRs from earlier syncs (empty if gh is unavailable)."""
+    if shutil.which("gh") is None:
+        return []
+    result = _run_gh(
+        ["pr", "list", "-R", github_repo, "--state", "open",
+         "--json", "headRefName,url"],
+        cwd=repo_root, env=_gh_env(config),
+    )
+    if result.returncode != 0:
+        raise click.ClickException(f"gh pr list failed: {result.stderr.strip()}")
+    return [pr["url"] for pr in json.loads(result.stdout or "[]")
+            if pr["headRefName"].startswith(SYNC_BRANCH_PREFIX)]
+
+
+def _sync_message(changes: list[str], forgejo_sha: str) -> tuple[str, str]:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    n = len(changes)
+    title = f"Sync from Forgejo ({today}, {n} change{'s' if n != 1 else ''})"
+    listing = "\n".join(f"- {c}" for c in changes)
+    body = (
+        f"Batch sync of Forgejo `main` up to `{forgejo_sha[:12]}`.\n\n"
+        f"{listing}\n\n"
+        "**Squash-merge this PR** — the next `forge sync` locates its starting "
+        "point by matching GitHub's tree to a Forgejo commit.\n\n"
+        f"Forgejo-Sync: {forgejo_sha}"
+    )
+    return title, body
+
+
+def sync_to_github(
+    config: ForgeConfig,
+    repo_path: str = ".",
+    remote: str = "origin",
+    base: str = "main",
+    dry_run: bool = False,
+    echo=click.echo,
+) -> str | None:
+    """Open one GitHub PR that brings GitHub's *base* up to Forgejo's *base*.
+
+    Returns the PR URL (or a prefilled compare URL when gh is not installed), or
+    None when there is nothing to sync or on a dry run.
+    """
+    if not is_git_repo(repo_path):
+        raise click.ClickException(f"{repo_path} is not a git repository.")
+    repo_root = get_repo_root(repo_path)
+    github_repo = _resolve_github_repo(config, get_repo_name(repo_root))
+
+    for name in ("forgejo", remote):
+        if not has_remote(repo_root, name):
+            raise click.ClickException(f"No '{name}' remote found.")
+        try:
+            fetch_remote(repo_root, name)
+        except GitError as e:
+            raise click.ClickException(f"Could not fetch '{name}': {e}")
+
+    forgejo_ref, github_ref = f"forgejo/{base}", f"{remote}/{base}"
+    try:
+        forgejo_sha = rev_parse(repo_root, forgejo_ref)
+        github_sha = rev_parse(repo_root, github_ref)
+        forgejo_tree = rev_parse(repo_root, f"{forgejo_sha}^{{tree}}")
+        github_tree = rev_parse(repo_root, f"{github_sha}^{{tree}}")
+    except GitError as e:
+        raise click.ClickException(f"Could not resolve {forgejo_ref} / {github_ref}: {e}")
+
+    if forgejo_tree == github_tree:
+        echo(f"Nothing to sync: {github_ref} already matches {forgejo_ref}.")
+        return None
+
+    synced = _last_synced_commit(repo_root, forgejo_ref, github_tree)
+    if synced is None:
+        raise click.ClickException(
+            f"{github_ref} has changes that are not on {forgejo_ref} (or a sync PR "
+            "was merged without squashing). Bring those changes into Forgejo first, "
+            "then re-run."
+        )
+
+    pending = _open_sync_prs(config, repo_root, github_repo)
+    if pending:
+        raise click.ClickException(
+            "An earlier sync PR is still open — merge or close it first: "
+            + ", ".join(pending)
+        )
+
+    changes = first_parent_log(repo_root, f"{synced}..{forgejo_sha}", "%h %s")
+    title, body = _sync_message(changes, forgejo_sha)
+    if dry_run:
+        echo(f"[dry run] would open on {github_repo}: {title}\n\n{body}")
+        return None
+
+    commit = commit_tree(repo_root, forgejo_tree, github_sha, f"{title}\n\n{body}")
+    branch = f"{SYNC_BRANCH_PREFIX}{forgejo_sha[:12]}"
+    _warn_on_repo_mismatch(repo_root, remote, github_repo)
+    try:
+        # Forced: a retry after a failed run rebuilds the same branch name.
+        push_refspec(repo_root, remote, f"+{commit}:refs/heads/{branch}")
+    except GitError as e:
+        raise click.ClickException(f"Could not push '{branch}' to '{remote}': {e}")
+
+    if shutil.which("gh") is None:
+        query = urlencode({"expand": 1, "title": title, "body": body})
+        echo("gh not installed — open the PR from this prefilled link:")
+        return f"https://github.com/{github_repo}/compare/{base}...{branch}?{query}"
+    return _gh_pr_create(config, repo_root, github_repo, branch, base, title, body)

@@ -137,3 +137,29 @@ def list_tree(path: str | Path, ref: str = "HEAD") -> list[str]:
     """Paths tracked at *ref*, relative to the repo root."""
     out = _run(["ls-tree", "-r", "--name-only", ref], cwd=path)
     return [line for line in out.splitlines() if line]
+
+
+def rev_parse(path: str | Path, ref: str) -> str:
+    """Resolve *ref* (e.g. 'forgejo/main' or 'main^{tree}') to a full object id."""
+    return _run(["rev-parse", "--verify", ref], cwd=path)
+
+
+def first_parent_log(
+    path: str | Path, rev_range: str, fmt: str, max_count: int | None = None
+) -> list[str]:
+    """One formatted line per first-parent commit in *rev_range*, newest first."""
+    args = ["log", "--first-parent", f"--format={fmt}"]
+    if max_count is not None:
+        args.append(f"--max-count={max_count}")
+    out = _run([*args, rev_range], cwd=path)
+    return [line for line in out.splitlines() if line]
+
+
+def commit_tree(path: str | Path, tree: str, parent: str, message: str) -> str:
+    """Create a commit with *tree* on top of *parent* without touching any branch."""
+    return _run(["commit-tree", tree, "-p", parent, "-m", message], cwd=path)
+
+
+def push_refspec(path: str | Path, remote: str, refspec: str) -> None:
+    """Push an explicit refspec (e.g. '<sha>:refs/heads/x'; prefix '+' to force)."""
+    _run(["push", remote, refspec], cwd=path)

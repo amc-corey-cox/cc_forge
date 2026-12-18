@@ -85,7 +85,7 @@ cc_forge/
 │       ├── forgejo.py          # Forgejo API client (httpx)
 │       ├── docker.py           # Container lifecycle (Docker SDK)
 │       ├── session.py          # Session orchestration
-│       └── promote.py          # Forgejo PR → GitHub PR
+│       └── promote.py          # Forgejo PR → GitHub PR; forge sync batch
 ├── tests/
 │   ├── unit/                   # Unit tests (mocked dependencies)
 │   └── integration/            # Integration tests (real Docker/Forgejo)
@@ -108,10 +108,20 @@ cc_forge/
 
 ### Git Workflow
 
+**Forgejo is home for this repo; GitHub is a downstream copy.**
+
+- The `forgejo` remote is where work goes: push branches there and open PRs in Forgejo
+  (`git push` defaults to it in the maintainer's clone).
+- **Never push to `origin` (GitHub)** — not branches, not `main`. A local pre-push hook
+  enforces this; don't bypass it with `FORGE_ALLOW_GITHUB_PUSH` unless asked.
+- GitHub is updated only by `forge sync`, run when the maintainer asks: it opens one
+  PR whose tree matches Forgejo's `main`, which is then **squash-merged** on GitHub.
+- Don't promote this repo's own PRs or issues to GitHub with `forge promote`; batching
+  through `forge sync` is the intended path.
 - Branch from `main` for all work
 - Use descriptive branch names: `feature/add-red-team`, `fix/ollama-connection`
 - **Commit messages**: One line only, concise and descriptive (no multi-line bodies)
-- PRs require description of changes and testing done
+- PRs (on Forgejo) require description of changes and testing done
 - Squash commits when merging (keep history clean)
 
 ---
@@ -141,7 +151,7 @@ cc_forge/
 - Make external network calls without explicit permission
 - Modify `.gitignore` to hide files that should be tracked
 - Delete files without explicit permission
-- Push directly to `main` (use PRs)
+- Push directly to `main` (use PRs), or push anything to GitHub except via `forge sync`
 - Embed sensitive system information (see above)
 
 ---
@@ -186,4 +196,4 @@ This document should evolve as the project evolves. If you identify missing guid
 
 ---
 
-*Last updated: 2026-06-18 — Refreshed project structure (promote, workframe, eval, remote-forge)*
+*Last updated: 2026-11-11 — Forgejo-first git workflow; GitHub updated via `forge sync`*
