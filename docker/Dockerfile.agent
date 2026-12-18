@@ -26,11 +26,12 @@ RUN apt-get update && apt-get install -y \
 # Install Claude Code (globally via npm, available to all users)
 RUN npm install -g @anthropic-ai/claude-code
 
-# OpenCode, pinned so image builds are reproducible. The npm package is a thin
-# wrapper that fetches a platform binary in postinstall, so it needs no newer
-# Node than the base image ships. Installed as root like Claude Code, since the
-# global npm prefix isn't writable by the agent user.
-RUN npm install -g opencode-ai@1.18.31 && opencode --version
+# OpenCode 2, pinned so image builds are reproducible. (V1 was the `opencode-ai`
+# package; V2 is `@opencode/cli` and reads V1 config unchanged.) The npm package
+# is a thin wrapper that selects a platform binary in postinstall, so it needs no
+# newer Node than the base image ships. Installed as root like Claude Code, since
+# the global npm prefix isn't writable by the agent user.
+RUN npm install -g @opencode/cli@2.4.6 && opencode --version
 
 # Patch Claude Code: strip ?beta=true query params that Ollama rejects with 404/500.
 # CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 doesn't reliably strip query params in all versions.

@@ -46,6 +46,20 @@ This launches Claude Code backed by local Ollama models. Behind the scenes forge
 4. Launches an agent container that clones from Forgejo — no host mount.
 5. Drops you into an interactive Claude Code session inside the container.
 
+### Pick a model
+
+`forge models` lists what Ollama has pulled (`*` marks the configured default), and
+`--model` overrides `FORGE_AGENT_MODEL` for one session:
+
+```bash
+forge models
+forge run --model qwen3-coder-32k
+forge run --agent aider --model qwen3-coder-32k    # same spelling for every harness
+```
+
+A bare name or `ollama/<name>` both work; each harness gets the form it expects. forge
+checks the model exists before starting anything and suggests close matches on a typo.
+
 ### Use a remote API instead of local models
 
 ```bash
@@ -70,8 +84,10 @@ Launches Aider against the same Ollama instance instead of Claude Code.
 forge run --agent opencode
 ```
 
-OpenCode reaches Ollama through its OpenAI-compatible endpoint, configured via an
-injected `~/.config/opencode/opencode.json` rather than environment variables.
+OpenCode (version 2) reaches Ollama through its OpenAI-compatible endpoint,
+configured via an injected `~/.config/opencode/opencode.json` rather than
+environment variables. That file also names the session's model, since OpenCode 2's
+interactive command takes no `-m` flag.
 
 Worth knowing when choosing: OpenCode's per-request overhead is roughly 7,100
 tokens against Claude Code's ~16,800, most of the difference being tool schemas.
@@ -212,9 +228,70 @@ forge pr-show <pr-number>
 Prints the head branch, base branch, title, and body as JSON. (It's also the call
 the workstation wrapper makes under the hood to fetch metadata from the server.)
 
+### Batch sync: Forgejo as home, GitHub as downstream
+
+For a repo you develop *in* Forgejo (not just agent work), `forge sync` brings GitHub
+up to date in one PR instead of promoting each Forgejo PR:
+
+```bash
+forge sync --dry-run    # list the Forgejo changes the PR would carry
+forge sync              # push forge-sync/<sha> to GitHub and open the PR
+```
+
+The PR is a single commit on top of GitHub's `main` whose tree is exactly Forgejo's
+`main`; individual Forgejo commits (and their dates) are not replayed. **Squash-merge
+it** — the next sync finds its starting point by matching GitHub's tree to a Forgejo
+commit. `forge sync` refuses if GitHub has changes that aren't on Forgejo, or if an
+earlier sync PR is still open. Without `gh` installed it prints a prefilled
+compare link instead of creating the PR.
+
+Suggested local setup for such a repo (all per-clone, nothing committed):
+
+```bash
+git config remote.pushDefault forgejo           # bare `git push` goes to Forgejo
+git branch --set-upstream-to=forgejo/main main
+# optional: a .git/hooks/pre-push that rejects pushes to origin except forge-sync/*
+```
+
 ---
 
-## 5. Prune Stale Forgejo Branches
+## 5. Sessions and Cleanup
+
+```bash
+forge status            # running sessions: agent, model, branch, age
+forge status --all      # include stopped containers
+forge stop <name>       # or --all
+forge clean             # list stale containers and dangling agent images
+forge clean --apply     # remove them
+```
+
+Closing the terminal or `kill`ing forge still tears the container down. If forge is
+killed outright (SIGKILL, a crash), the container keeps running with no session behind
+it; `forge status` shows it as **orphaned** and `forge clean` removes it. Only images
+built by forge are cleaned, never other images on the host.
+
+### Session history
+
+Every session is recorded locally — repo, branch, agent, model, start/end, outcome
+(`ok`, `agent-exit`, `interrupted`, `signal`, `error`), the Forgejo branches pushed and
+PRs opened during it, and the agent's own transcript, copied out before the container
+is removed:
+
+```bash
+forge history                 # recent sessions (-n N, --repo NAME)
+forge history <id-prefix>     # one session in detail, with its transcript location
+```
+
+Records live in `~/.local/state/forge/` (`$XDG_STATE_HOME/forge`): an append-only
+`sessions.jsonl` plus `sessions/<id>/` for transcripts (Claude Code's
+`~/.claude/projects`, aider's chat history, OpenCode's session store; credential files
+are never copied). A session showing **no end recorded** was killed outright — or is
+still running.
+
+Two sessions on the same repo are fine — forge notes the overlap at start; have each
+agent work on its own branch to avoid push conflicts.
+
+## 6. Prune Stale Forgejo Branches
 
 Every session pushes a branch to Forgejo. Once its PR is closed, merged, or
 abandoned, the branch lingers and clutters the namespace. Clean them up on
@@ -238,6 +315,12 @@ forge prune --forgejo-repo cc_forge   # target a repo without deriving from orig
 
 ## Configuration Reference
 
+`forge doctor` checks everything below plus the running stack — config files and their
+permissions, the docker gid, containers, runner registration, the Forgejo token, Ollama
+and the default model, and what an agent container can reach from forge-network — and
+prints a fix for each problem (`--quick` skips the container probe). `forge setup`
+handles first-time configuration; see the README.
+
 Settings are read from `~/.config/forge/config.env`, a `.env` file in the working
 directory, or environment variables (which take precedence). The common ones:
 
@@ -246,7 +329,7 @@ directory, or environment variables (which take precedence). The common ones:
 | `FORGE_FORGEJO_TOKEN` | *(required)* | Forgejo API token |
 | `FORGE_FORGEJO_URL` | `http://localhost:3000` | Forgejo instance URL |
 | `FORGE_AGENT_API_KEY` | *(empty)* | API key for `--passthrough` mode (also honors `ANTHROPIC_API_KEY`) |
-| `FORGE_AGENT_MODEL` | `qwen3-coder-64k` | Model for the agent in Ollama mode |
+| `FORGE_AGENT_MODEL` | `qwen3-coder-64k` | Ollama model for the agent (bare or `ollama/` name; `--model` overrides per session) |
 | `FORGE_GITHUB_TOKEN` | *(empty)* | GitHub token — for the agent's GitHub reads, and for promote when `gh` isn't authed |
 | `FORGE_GITHUB_REPO` | *(empty)* | GitHub `owner/repo` for single-machine promote (or set `FORGE_GITHUB_OWNER`) |
 | `FORGE_GITHUB_OWNER` | *(empty)* | GitHub owner; repo name derived from the local directory |

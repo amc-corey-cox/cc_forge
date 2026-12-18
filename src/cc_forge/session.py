@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
+import signal
 import tarfile
 import tempfile
 from pathlib import Path
@@ -17,8 +19,14 @@ from cc_forge.docker import (
     cleanup_container,
     ensure_infrastructure_running,
     exec_agent,
+    _docker_client,
+    list_forge_containers,
+    new_container_name,
     run_agent_container,
+    stale_containers,
 )
+from cc_forge import history
+from cc_forge.ollama import OllamaError, close_matches, has_model, list_models
 
 from cc_forge.forgejo import ForgejoClient
 from cc_forge.git import (
@@ -295,6 +303,111 @@ def _extract_ref(repo_dir: Path, ref: str, target: Path) -> None:
             tar.extractall(target, filter="data")
 
 
+@contextlib.contextmanager
+def _signals_as_exit():
+    """Turn SIGHUP/SIGTERM into SystemExit so ``finally`` cleanup still runs.
+
+    Without this, closing the terminal (SIGHUP) or a plain ``kill`` ends the
+    forge process outright and leaves the agent container running.
+    """
+    def _exit(signum, frame):
+        raise SystemExit(128 + signum)
+
+    previous = {sig: signal.signal(sig, _exit) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def check_model_available(config: ForgeConfig, model: str) -> None:
+    """Fail fast, before any container starts, if Ollama doesn't have *model*."""
+    try:
+        available = list_models(config.ollama_cpu_url)
+    except OllamaError as e:
+        raise click.ClickException(f"{e}\nStart Ollama, or use --passthrough.")
+    if has_model(model, available):
+        return
+    hint = close_matches(model, available)
+    msg = f"Model '{model}' is not available in Ollama at {config.ollama_cpu_url}."
+    if hint:
+        msg += f" Did you mean: {', '.join(hint)}?"
+    msg += " See `forge models`."
+    raise click.ClickException(msg)
+
+
+def _warn_about_other_sessions(repo_name: str) -> None:
+    """Point out overlapping sessions on this repo and leftovers worth cleaning."""
+    try:
+        running = [c for c in list_forge_containers()
+                   if c["repo"] == repo_name and not c["orphaned"]]
+        stale = stale_containers()
+    except Exception:  # advisory only; never block a session on it
+        return
+    if running:
+        names = ", ".join(c["name"] for c in running)
+        click.echo(f"Note: another session is already running on {repo_name} ({names}). "
+                   "Have each agent work on its own branch to avoid push conflicts.")
+    if stale:
+        click.echo(f"Note: {len(stale)} stale forge container(s) found; "
+                   "`forge clean` lists them.")
+
+
+def _safe_record(event: str, session_id: str, **fields: object) -> None:
+    """History is a record, not a dependency: a write failure never ends a session."""
+    try:
+        history.record(event, session_id, **fields)
+    except OSError as e:
+        click.echo(f"Warning: could not write session history: {e}", err=True)
+
+
+def _save_transcripts(container_id: str, adapter: AgentAdapter, session_id: str) -> list[str]:
+    if not adapter.transcript_paths:
+        return []
+    try:
+        container = _docker_client().containers.get(container_id)
+        return history.save_transcripts(
+            container, adapter.transcript_paths, history.session_dir(session_id))
+    except Exception as e:
+        click.echo(f"Warning: could not save the agent transcript: {e}", err=True)
+        return []
+
+
+def _forgejo_activity(config: ForgeConfig, owner: str, repo_name: str,
+                      since: str) -> dict:
+    """Branches pushed and PRs opened on Forgejo since *since* (ISO 8601, UTC)."""
+    from datetime import datetime
+
+    def after(ts: str | None) -> bool:
+        try:
+            return bool(ts) and datetime.fromisoformat(ts) >= datetime.fromisoformat(since)
+        except ValueError:
+            return False
+
+    try:
+        with ForgejoClient(config) as forgejo:
+            branches = [b["name"] for b in forgejo.list_branches(owner, repo_name)
+                        if after(b.get("commit", {}).get("timestamp"))]
+            prs = [{"number": p["number"], "title": p["title"], "url": p["html_url"]}
+                   for p in forgejo.list_pull_requests(owner, repo_name)
+                   if after(p.get("created_at"))]
+    except Exception:
+        return {"branches": None, "prs": None}  # unknown, not "none"
+    return {"branches": branches, "prs": prs}
+
+
+def _summarize(session_id: str, transcripts: list[str], activity: dict) -> None:
+    branches, prs = activity.get("branches"), activity.get("prs")
+    if branches:
+        click.echo(f"Branches pushed: {', '.join(branches)}")
+    if prs:
+        click.echo("PRs opened: " + ", ".join(f"#{p['number']}" for p in prs))
+    if transcripts:
+        click.echo(f"Transcript saved: {history.session_dir(session_id)}")
+    click.echo(f"Session recorded: forge history {session_id}")
+
+
 def start_session(
     config: ForgeConfig,
     repo_path: str,
@@ -319,6 +432,10 @@ def start_session(
     repo_name = get_repo_name(repo_root)
     branch = get_current_branch(repo_root)
     click.echo(f"Repository: {repo_name} (branch: {branch})")
+
+    model = "" if passthrough else adapter._model(config)
+    if model:
+        check_model_available(config, model)
 
     # 2. Start infrastructure
     click.echo("Ensuring forge infrastructure is running...")
@@ -376,28 +493,58 @@ def start_session(
                 except GitError:
                     click.echo("Warning: could not restore forgejo remote URL.", err=True)
 
-    # 7. Launch agent container
-    backend = "API pass-through" if passthrough else "local Ollama"
-    click.echo(f"Starting {agent} agent container ({backend})...")
-    container_id = run_agent_container(
-        config,
-        repo_url=clone_url,
-        branch=branch,
-        repo_name=repo_name,
-        agent=agent,
-        adapter=adapter,
-        passthrough=passthrough,
-    )
-    click.echo(f"Container started. Launching {agent}...")
-    click.echo("---")
+    _warn_about_other_sessions(repo_name)
 
-    # 8. Exec agent interactively and wait
+    # 7. Launch agent container
+    backend = "API pass-through" if passthrough else f"local Ollama, {model}"
+    click.echo(f"Starting {agent} agent container ({backend})...")
+    session_id = new_container_name(repo_name)
+    started_at = history.now_iso()
+    _safe_record("start", session_id, repo=repo_name, path=str(repo_root), branch=branch,
+                 agent=agent, model=model or "api", passthrough=passthrough, private=private)
+    outcome: dict = {"result": "error"}
+    container_id = None
     try:
-        exec_agent(container_id, adapter, config, passthrough=passthrough)
-    finally:
-        adapter.save_state(container_id, config, passthrough)
-        click.echo("\n--- Session ended. Cleaning up container...")
-        cleanup_container(container_id)
+        container_id = run_agent_container(
+            config,
+            repo_url=clone_url,
+            branch=branch,
+            repo_name=repo_name,
+            agent=agent,
+            adapter=adapter,
+            passthrough=passthrough,
+            model=model,
+            name=session_id,
+        )
+        click.echo(f"Container started. Launching {agent}...")
+        click.echo("---")
+
+        # 8. Exec agent interactively and wait
+        with _signals_as_exit():
+            try:
+                code = exec_agent(container_id, adapter, config, passthrough=passthrough)
+                outcome = {"result": "ok" if code == 0 else "agent-exit", "exit_code": code}
+            except SystemExit as e:
+                outcome = {"result": "signal", "exit_code": e.code}
+                raise
+            except KeyboardInterrupt:
+                outcome = {"result": "interrupted"}
+                raise
+            except Exception as e:
+                outcome = {"result": "error", "error": str(e)[:500]}
+                raise
+            finally:
+                transcripts = _save_transcripts(container_id, adapter, session_id)
+                adapter.save_state(container_id, config, passthrough)
+                click.echo("\n--- Session ended. Cleaning up container...")
+                cleanup_container(container_id)
+                activity = _forgejo_activity(config, owner, repo_name, started_at)
+                _safe_record("end", session_id, transcripts=transcripts, **activity, **outcome)
+                _summarize(session_id, transcripts, activity)
+    except Exception as e:
+        if container_id is None:  # never got as far as a container
+            _safe_record("end", session_id, result="error", error=str(e)[:500])
+        raise
 
     click.echo("Done. Review changes in Forgejo at "
                f"{config.forgejo_url}/{owner}/{repo_name}")

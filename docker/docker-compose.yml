@@ -42,7 +42,7 @@ services:
     # Join the host's docker group so the runner can use the mounted docker.sock.
     # Required and host-specific — set FORGE_DOCKER_GID to `getent group docker`'s gid in
     # docker/.env. No default: a wrong gid silently breaks socket access, so fail fast instead.
-    # Setup automation (#98) can auto-detect it.
+    # `forge setup` auto-detects it.
     group_add:
       - "${FORGE_DOCKER_GID:?set FORGE_DOCKER_GID to the host docker group gid (getent group docker)}"
     depends_on:
